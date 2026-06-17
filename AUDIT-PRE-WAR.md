@@ -1,0 +1,141 @@
+# Pre-War Audit — Security State OS (Red Team)
+
+> 날짜: 2026-06-17 · 역할: Red Team Auditor (구현자 아님)
+> 원칙: 칭찬 금지 · 균열만 · claimed ≠ observed · "될 것 같다" 금지 · 가능하면 재현
+> 컨닝 금지: flvax/freelang-security-state(다른 워커)는 **균열 지적 목적의 정적 감사만**, 코드 흡수 안 함.
+
+## 0. 감사 대상 · 데이터 흐름
+
+| 시스템 | 언어 | 엔트리 | 수집 모델 | 저장 | 감사 방식 |
+|---|---|---|---|---|---|
+| **sec-state-stream** | python | `server.py` → 2 스레드 | inotify(파일) + procfs 1s(프로세스) | RAM deque(10000) | **라이브 실증 (A1~A5)** |
+| **flvax** | FreeLang | `server.fl` :39300 | `dir_list` 폴링 2s | SQLite | 정적 (미기동) |
+| **freelang-security-state** | FreeLang | `security-os.fl` | `find+sha256sum` 풀스캔 1s | events.log 텍스트 | 정적 |
+
+```
+공통 DNA:  Observe → Store(append) → State=f(Evidence,now) → Explain → Alarm
+철학(탐지엔진=방문객 / State=주인)은 셋 다 동일.
+그러나 Observe 계층의 모델 선택에서 셋 다 같은 급소를 공유한다.
+```
+
+## 1. claimed ≠ observed (다른 워커 메모리 주장 vs 실제 코드)
+
+| claimed (메모리) | observed (코드) | 판정 |
+|---|---|---|
+| flvax "procfs lineage ✅" | `flvax/collector.fl` = 파일만, 프로세스/ppid 코드 0줄 | ❌ 코드 부재 |
+| flvax "try 8틱 안정" | flvax 4개 .fl 어디에도 `try` 없음 | ❌ 미관찰 (try 없는 행운의 8틱) |
+| security-state "24h 지향" | `security-os.fl` = `(run dir 10)` → 10틱 후 종료 | ❌ 장기실행 코드 아님 |
+| sec-state-stream "Day1/2 검증됨" | A1~A5 대부분 사실, 단 비재귀/short-lived/false-health는 감사 전 미검증 | ⚠️ 부분 |
+
+---
+
+## 2. CRITICAL
+
+### C-1 · 폴링/스냅샷 모델은 short-lived 이벤트를 구조적으로 못 본다 (세 시스템 공통)
+- **Severity:** CRITICAL (설계)
+- **Evidence:** sec-stream `watch_procs(interval=1.0)` 스냅샷 diff / flvax `set_interval 2000` / security-state `sleep 1` + 풀스캔. 모두 두 표본 *사이*의 생성·소멸 관측 불가.
+- **Reproduction (실측):** `[A3]` 12개 즉시 종료 프로세스 주입 → `PROC_START` 포착 **1/12**.
+- **Impact:** 공격자는 1~2초 안에 끝낸다. dropper·`curl|sh`·in-memory 실행 전부 통과. 탐지율 문제가 아니라 관측 자체가 0.
+- **Fix:** 프로세스 축은 커널 이벤트(`PROC_EVENTS` netlink / eBPF). 막히면 "short-lived 미탐"을 명시적 한계로 문서화 + health 노출.
+
+### C-2 · sec-state-stream: 비재귀 감시 → 하위 디렉터리 전량 실명
+- **Severity:** CRITICAL (설계/구현)
+- **Evidence:** `watch_files`는 인자 경로에만 `inotify_add_watch`. `IN_ISDIR`·동적 watch 추가 없음.
+- **Reproduction (실측):** `[A1]` `/tmp/sec_live/deepdir/secret{0..9}.sh` 10개 → 포착 **0건**.
+- **Impact:** 실제 트리에서 루트 한 칸만 보고 99% 실명. 한 단계 하위 쓰기로 우회.
+- **Fix:** 트리 walk 후 전 디렉터리 watch + `IN_CREATE|IN_ISDIR` 동적 추가 (`max_user_watches` 주의).
+
+### C-3 · flvax: 첫 `file_read` 실패에 try 없음 → 데몬 크래시
+- **Severity:** CRITICAL (구현)
+- **Evidence:** `collector.fl` `(content (file_read full))` 가드 없음, `server.fl` tick 상위 try 없음. 권한 0/삭제 중/FIFO/대용량 파일 read 시 throw → uncaught(ai-village restart64 양상) → 데몬 사망.
+- **Reproduction (제시):** 감시 경로에 권한 0 파일 또는 read 중 사라지는 파일 → 다음 틱 throw. (미기동이라 정적 근거)
+- **Impact:** 백신이 조용히 죽고 이후 위협 0 탐지.
+- **Fix:** tick 전체 try/catch + `file_read` 전 `is-file?`·크기 가드.
+
+### C-4 · freelang-security-state: events.log가 O(n²)로 자라며 틱을 잡아먹는다
+- **Severity:** CRITICAL (구현)
+- **Evidence:** `security-os.fl` `store-event`: 전체 로그 read 후 `(str prev ...)` 재기록 = 기록마다 O(n).
+- **Reproduction (제시):** drift 지속 시 N번째 기록 비용 ∝ N. 로그 10MB면 매 틱 10MB read+write.
+- **Impact:** 장기실행할수록 느려져 디스크/CPU 포화. retention 없어 무한 증가.
+- **Fix:** append 모드 쓰기 또는 SQLite + retention.
+
+---
+
+## 3. HIGH
+
+### H-1 · sec-state-stream: false-200 health (스레드 죽어도 "ok")
+- **Severity:** HIGH (운영)
+- **Evidence:** `/health` 항상 `{"status":"ok"}`. collector는 daemon 스레드, 죽어도 HTTPServer 생존.
+- **Reproduction (실측):** 이번 세션 `--port` 인자 버그로 파일축 스레드 사망 시 `/health=ok` + `/state files_*=0`. 살아있는 척하는 장님.
+- **Impact:** 모니터링 정상 오인 → 무방비 구간 무한 지속.
+- **Fix:** 스레드 `last_event_ts`/생존 플래그를 health 반영, 무이벤트+dead면 `degraded`.
+
+### H-2 · sec-state-stream: rename storm = mass_delete/mass_modify 오탐
+- **Severity:** HIGH (구현)
+- **Evidence:** `_MAP` `IN_MOVED_FROM→FILE_DELETE`, `IN_MOVED_TO→FILE_CREATE`, cookie 페어링 없음.
+- **Reproduction (실측):** `[A2]` 30 rename → `DELETE 30 + CREATE 30` 이중계상, `mass_delete` WARN 오발동.
+- **Impact:** mv/빌드/로그로테이트가 "랜섬웨어"로. 경보 피로 → 진짜 무시.
+- **Fix:** `cookie`로 MOVED_FROM↔MOVED_TO 페어링 → `FILE_RENAME` 단일 이벤트.
+
+### H-3 · 시그니처가 평문 substring (flvax / security-state)
+- **Severity:** HIGH (설계)
+- **Evidence:** flvax `(str-contains-in content pattern)` (시그니처 `169.254.169.254`/`AKIA`/`eval(`), security-state `risky?` = `str-contains-in diff "/usr/"...`.
+- **Impact:** 미탐(base64/문자열분할/`eval (` 공백) + 오탐(`version.shtml`의 `.sh`, 문서의 `AKIA`) + 시그니처 파일 자기탐지.
+- **Fix:** 정규식/토큰 경계, 파일유형 컨텍스트 게이트, 시그니처 자기제외.
+
+### H-4 · flvax: FILE_CREATE만 본다 (수정·삭제 실명)
+- **Severity:** HIGH (설계)
+- **Evidence:** `collect-scan` `created=(filter (not (contains? prev f)) now)`. baseline 진입 파일은 영원히 "기존", 수정/덮어쓰기/삭제 0.
+- **Impact:** 기존 설정/바이너리 변조(최빈 침해) 전무 탐지. baseline append만 → 재생성 TOCTOU 누락.
+- **Fix:** baseline에 mtime/size/hash 저장 비교, 삭제(prev−now) 감지.
+
+---
+
+## 4. MEDIUM
+
+### M-1 · sec-stream store: append-only 주장 vs deque drop + 영속성 0
+- **Severity:** MEDIUM (설계) · **Evidence:** `deque(maxlen=10000)` → 초과 silent drop, 종료 시 전량 소실.
+- **Reproduction:** `[A4]` flood(>10000/10s)면 `state.since()` 윈도우 과소 카운트.
+- **Impact:** Evidence 불변 아님 → 포렌식 불가. **Fix:** SQLite(WAL) + retention. (flvax는 이 점 우위)
+
+### M-2 · sec-stream: state.level vs rules.severity 임계 불일치
+- **Severity:** MEDIUM (구현) · **Evidence/Repro:** `[A5]` `level=NORMAL`인데 `WARN:mass_delete`·`WARN:file_spread` 공존. `state.TH`(deleted=50)와 rules(R1≥20) 따로.
+- **Impact:** "정상" 표시 + 경보 동시 → 운영자 신뢰 붕괴. **Fix:** level을 rules 최대 severity에서 유도.
+
+### M-3 · security-state: 풀스캔 매 틱 + baseline 메모리 고정 + `head -20` 절단
+- **Severity:** MEDIUM (설계/운영) · **Evidence:** `find -exec sha256sum` 매 틱(대규모 1초 초과→틱 밀림), `baseline` 지역변수(재시작=침해후 상태를 정상 고정/poisoning), `diff | head -20`(21번째 변경 침묵).
+- **Impact:** CPU 포화 + 재시작 세탁 + 일부만 보고. **Fix:** baseline 영속(서명), 증분 스캔, 절단 제거/알림.
+
+### M-4 · sec-stream: IN_Q_OVERFLOW 미처리 + 8192 read 경계
+- **Severity:** MEDIUM (구현) · **Evidence:** `_WATCH_MASK/_MAP`에 `IN_Q_OVERFLOW(0x4000)` 없음(오버플로 버림), `os.read(fd,8192)` 고정·경계 캐리오버 없음.
+- **Impact:** burst로 커널 큐 넘치면 유실 사실조차 모름. **Fix:** 오버플로 감지 시 "유실 발생" 경보+재동기화, 잔여 바이트 캐리오버.
+
+---
+
+## 5. 최종 결론
+
+### "이 시스템은 어디에서 처음 죽는가?"
+세 시스템 모두 **크래시보다 먼저 "실명(silent blindness)"으로 죽는다.**
+1. **sec-state-stream** — 하위 디렉터리(C-2, 실측 0/10) + short-lived 프로세스(C-1, 실측 1/12)를 못 보고, 스레드 죽어도 health=ok(H-1, 실측). *살아있는 척하는 장님*이 첫 죽음.
+2. **flvax** — 먼저 **실제 크래시**: 권한없는/사라지는/대용량 파일 `file_read` 첫 순간 try 부재로 데몬 종료(C-3).
+3. **freelang-security-state** — *시간이 죽인다*: O(n²) 로그(C-4)+풀스캔(M-3) 누적 → 틱 밀림/포화. 게다가 10틱 후 자가 종료.
+
+### "설계 / 구현 / 운영?"
+- **가장 깊은 균열 = 설계.** 셋 다 *폴링/스냅샷 + 단일 디렉터리 + 평문 substring* 관측 모델 → 공격자의 시간(1초 미만)·공간(트리·난독화) 척도를 원천적으로 못 따라감. 탐지율을 올려도 안 보이는 건 영원히 안 보인다.
+- 그 위에 **구현 문제**(false-200, try 부재 크래시, O(n²) 로그, rename 이중계상, 큐 오버플로 무시)가 두 번째 죽음을, **운영 문제**(24h 미검증, baseline 비영속, retention 부재)가 장기 생존 실패를 얹는다.
+
+### 우선순위 권고
+**C-1(관측 모델)과 C-3(flvax 크래시 가드) 먼저.** 관측 모델을 고치지 않은 수리는 *더 정확히 아무것도 못 보는 시스템*을 만들 뿐이다.
+
+---
+
+## 부록 — 실증 로그 (sec-state-stream, :40312 라이브)
+```
+[A1] 비재귀: deepdir 하위 .sh 10개 생성 → 포착 0건  (전량 유실)
+[A2] rename storm 30 → DELETE 30 + CREATE 30 이중계상, 발동룰=[mass_delete, file_spread]
+[A3] short-lived: 12개 즉시종료 프로세스 → PROC_START 포착 1/12
+[A4] store: deque(maxlen=10000) silent drop, 재시작 시 0 (영속성 없음)
+[A5] state.level=NORMAL 인데 rules=[WARN:mass_delete, WARN:file_spread] (모순)
+```
+재현 절차는 본 레포의 collector/store/state/rules/server.py + 위 공격 시나리오로 동일 재생 가능.
+flvax C-3는 미기동 정적 근거이며, 격리 포트 기동 시 크래시까지 실제 재현 가능.
