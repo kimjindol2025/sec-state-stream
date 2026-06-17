@@ -94,6 +94,19 @@
 
 ---
 
+## ⑤ 라운드3 방어 — 모델→시스템 승급 (실제 flvax 데몬 기동, 2026-06-17)
+
+> 라운드2 재현은 collect-scan *모델* + 미니데몬이었다. 예상 공격: "넌 시스템이 아니라 모델을, 그것도 root로만 테스트했다(claimed≠observed가 너에게)." 방어=**실제 flvax `server.fl` 데몬을 격리 기동(:39351, 운영 무관)** 후 공격.
+
+- **[REPRODUCED] 실제 데몬은 IO throw를 견디고 생존:** dangling symlink(`evil_dangling.conf` → 없는 타겟)를 감시 디렉터리에 투입 → 매 틱 `file_mtime` ENOENT throw. **데몬은 `set_interval`이 throw를 삼켜 122회 throw에도 죽지 않음**(`/status` events=3 응답 지속). 라운드2 미니데몬 결론이 *실제 시스템*에서 재확인됨.
+- **[OBSERVED] throw 표면이 `file_read`→`file_mtime`로 이동:** v0.2 MODIFY 탐지 fix(baseline에 mtime 저장)가 매 틱 모든 파일 `file_mtime`을 부르며 **새 throw 표면**을 만들었다. 즉 "수정도 주장이다" — fix가 결함 하나(MODIFY 미탐)를 고치며 다른 throw 경로를 도입.
+- **[OBSERVED] 복구 동작:** throw 이후에도 다음 틱에 신규 악성(`after_attack.conf`, AKIA)을 정상 탐지 → 데몬은 죽지 않고 매 틱 재시도.
+- **[OPEN] 영구 부분실명 가설:** dangling symlink가 매 틱 throw로 그 틱의 `collect-scan` map을 중단시키므로, `dir_list` 정렬상 poison 뒤 파일은 매 틱 미스캔될 수 있다(영구). 정렬 앞/뒤 배치 결정 검증은 라운드3에서 중단됨 → 다음 사이클 OPEN. *크래시 아닌 silent blindness*라는 중심 명제를 강화하는 방향.
+
+→ 방어 판정: "모델 한정·root 한정" 공격은 **방어됨**(실제 데몬·system-level 재현). 단 `file_mtime` 영구 throw로 인한 부분실명은 OPEN으로 정직히 남긴다.
+
+---
+
 ## 종합 판정
 
 1. **수렴(①)** = 거의 확실한 결론 — 관측 모델이 근본, false-200/유실-인지가 진짜 승부처.
