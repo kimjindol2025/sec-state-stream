@@ -46,12 +46,21 @@
 - **Impact:** 실제 트리에서 루트 한 칸만 보고 99% 실명. 한 단계 하위 쓰기로 우회.
 - **Fix:** 트리 walk 후 전 디렉터리 watch + `IN_CREATE|IN_ISDIR` 동적 추가 (`max_user_watches` 주의).
 
-### C-3 · flvax: 첫 `file_read` 실패에 try 없음 → 데몬 크래시
-- **Severity:** CRITICAL (구현)
-- **Evidence:** `collector.fl` `(content (file_read full))` 가드 없음, `server.fl` tick 상위 try 없음. 권한 0/삭제 중/FIFO/대용량 파일 read 시 throw → uncaught(ai-village restart64 양상) → 데몬 사망.
-- **Reproduction (제시):** 감시 경로에 권한 0 파일 또는 read 중 사라지는 파일 → 다음 틱 throw. (미기동이라 정적 근거)
-- **Impact:** 백신이 조용히 죽고 이후 위협 0 탐지.
-- **Fix:** tick 전체 try/catch + `file_read` 전 `is-file?`·크기 가드.
+### C-3 · flvax: `file_read` 무가드 — [정정] "크래시" 프레임 전면 반증, 실제 영향=조용한 틱 중단
+> ⚠️ **2026-06-17 교차검증 + 전수 재현 정정.** 원본 C-3(CRITICAL: "권한0/사라지는 파일 read → 데몬 크래시")는
+> **미기동 정적 추정의 과장**이었다. flvax 워커가 데몬을 실기동해 1차 반증했고, 나는 v11 런타임에서 4단계를
+> 직접 재현해 **"크래시" 프레임 전체를 반증**했다. claimed("크래시한다")≠observed("런타임이 throw를 삼킨다").
+> 단, 죽지 않는 대신 *그 틱이 조용히 중단*되어 교차검증 중심명제(crash보다 silent blindness)를 오히려 입증. 상세=`CROSS-AUDIT.md`.
+
+- **Severity:** ~~CRITICAL(크래시)~~ → **MEDIUM** (구현, *부분 실명*이지 죽음 아님)
+- **메커니즘 1 — `file_read`는 throw (실측 ✅):** v11 `file_read`는 실패 시 빈값 아닌 **throw**. 존재하지 않는 경로 → `ENOENT` throw(T1). 가드/try 부재도 사실.
+- **메커니즘 2 — 그러나 `set_interval`이 throw를 삼킴 (실측 ✅, 결정적):** 틱 콜백에서 `file_read` throw해도 런타임이 `set_interval callback error for 'tick': ...` 로그만 남기고 **프로세스 생존**(미니데몬 7틱 연속 throw에도 생존, EXIT=124=timeout). flvax `flvax-tick`도 `set_interval` 콜백 → **데몬 안 죽는다.** ai-village restart64 양상은 set_interval 경로엔 적용 안 됨(다른 루프 구조였을 것).
+- **트리거 "권한 0 파일" (반증 ❌):** root 실행 → 권한 우회로 권한0도 `file_read` **성공**(T2, len=16). flvax/sec-stream 둘 다 root 데몬 → 발동 안 함. **이게 내 과장의 정체.**
+- **트리거 "단명 파일" (반증 ❌):** 다음 틱 `dir_list` 전 소멸 → `file_read` 도달 못 함(크래시도 아닌 "조용한 유실", C-1 귀속). flvax 워커 확인.
+- **트리거 "틱 내 삭제 TOCTOU" (실측 ❌ 크래시 아님):** `dir_list`↔`file_read` 사이 삭제 시 `ENOENT` throw는 발생하나 set_interval이 삼킴 → **크래시 아님**. 단 throw 지점 이후 같은 틱 코드는 스킵됨(미니데몬 `TICK-EXIT` 미출력).
+- **실제 Impact (실측):** 죽음이 아니라 **그 틱의 나머지 스캔 + `store-prune`이 조용히 누락** = 1주기 부분 실명. 반복되면 retention도 안 돌고 일부 파일 미스캔. *silent blindness이지 crash 아님.*
+- **Fix:** tick try/catch는 여전히 권장(틱이 통째 날아가지 않게 파일 단위 격리) + `file_read` 전 존재 확인. (권한 가드는 root 환경에선 무의미; 크래시 가드는 불필요로 판명.)
+- **연결:** flvax 워커가 "진짜 프로세스 죽음"으로 지목한 시그니처 파싱(그쪽 Issue 4, `scanner.fl` nth 범위밖)도 **이중 반증**: v11 `nth`는 범위밖에서 throw 아닌 **빈값**(실측), 설령 throw해도 set_interval이 삼킴. 워커는 없는 크래시 위해 v0.2 "수정"을 넣은 셈(해롭진 않음). §4.5 S-1(`--port`)은 set_interval 밖 동기 경로라 *진짜* 크래시 — 그 점은 유효.
 
 ### C-4 · freelang-security-state: events.log가 O(n²)로 자라며 틱을 잡아먹는다
 - **Severity:** CRITICAL (구현)
@@ -152,7 +161,7 @@
 ### "이 시스템은 어디에서 처음 죽는가?"
 세 시스템 모두 **크래시보다 먼저 "실명(silent blindness)"으로 죽는다.**
 1. **sec-state-stream** — 하위 디렉터리(C-2, 실측 0/10) + short-lived 프로세스(C-1, 실측 1/12)를 못 보고, 스레드 죽어도 health=ok(H-1, 실측). *살아있는 척하는 장님*이 첫 죽음.
-2. **flvax** — 먼저 **실제 크래시**: 권한없는/사라지는/대용량 파일 `file_read` 첫 순간 try 부재로 데몬 종료(C-3).
+2. **flvax** — [정정] *실제 크래시가 아니라 먼저 **조용히 미탐**.* 원본은 `file_read` 크래시(C-3)를, flvax 워커는 시그니처 파싱(Issue 4)을 "첫 죽음"으로 봤으나 **둘 다 전수 재현서 반증**: v11 `set_interval`이 틱 throw를 삼키고(데몬 생존), `nth`는 범위밖에서 빈값 반환(throw 아님). flvax의 첫 죽음은 *크래시가 없다* — 단명/변조/재생성/하위경로 악성을 통과시키며 200을 반환하는 *장님*. throw가 나도 그 틱만 조용히 중단될 뿐.
 3. **freelang-security-state** — *시간이 죽인다*: O(n²) 로그(C-4)+풀스캔(M-3) 누적 → 틱 밀림/포화. 게다가 10틱 후 자가 종료.
 
 ### "설계 / 구현 / 운영?"
@@ -160,7 +169,7 @@
 - 그 위에 **구현 문제**(false-200, try 부재 크래시, O(n²) 로그, rename 이중계상, 큐 오버플로 무시)가 두 번째 죽음을, **운영 문제**(24h 미검증, baseline 비영속, retention 부재)가 장기 생존 실패를 얹는다.
 
 ### 우선순위 권고
-**C-1(관측 모델)과 C-3(flvax 크래시 가드) 먼저.** 관측 모델을 고치지 않은 수리는 *더 정확히 아무것도 못 보는 시스템*을 만들 뿐이다.
+**C-1·C-2(관측 모델) 먼저.** [정정] 원본은 C-3(flvax 크래시 가드)를 1순위에 뒀으나 교차검증서 MEDIUM으로 강등 — 크래시 가드보다 *세 시스템 공통의 silent blindness(관측 모델)*가 진짜 첫 죽음이다. 관측 모델을 고치지 않은 수리는 *더 정확히 아무것도 못 보는 시스템*을 만들 뿐이다. (uncaught throw primitive 차단을 위한 tick try/catch는 저비용이니 함께.)
 
 ---
 
