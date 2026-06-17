@@ -91,7 +91,16 @@ class H(BaseHTTPRequestHandler):
                 lines.append(f"[{a['severity']}] {a['message']}")
             self._j({"lines": lines})
         elif self.path == "/health":
-            self._j({"status": "ok", "watching": WATCH, "buffered": len(STORE), "total_seen": STORE.total_seen})
+            # 능력을 정직하게 노출(fail-open 금지): 재귀 watch 여부·watch 실패·프로세스 축 한계
+            watch_err = [e for e in STORE.tail(1000) if e.get("type") == "WATCH_ERROR"]
+            cap = collector.proc_capabilities(1.0)
+            self._j({"status": "ok", "watching": WATCH,
+                     "buffered": len(STORE), "total_seen": STORE.total_seen,
+                     "file_axis": {"recursive": True, "watch_errors": len(watch_err),
+                                   "blind_paths": [e["path"] for e in watch_err][:20]},
+                     "proc_axis": cap,
+                     "known_blind_spots": (["short_lived_proc"] if cap["short_lived_blind"] else [])
+                                          + (["unwatched_paths"] if watch_err else [])})
         else:
             self.send_response(404); self.end_headers()
 

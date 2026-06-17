@@ -28,6 +28,7 @@ libc.inotify_add_watch.restype = ctypes.c_int
 libc.inotify_add_watch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
 
 IN_MODIFY=0x2; IN_CREATE=0x100; IN_DELETE=0x200; IN_MOVED_FROM=0x40; IN_MOVED_TO=0x80
+IN_ISDIR=0x40000000   # 이벤트 대상이 디렉토리임을 표시하는 플래그
 _MAP = [(IN_CREATE,"FILE_CREATE"),(IN_MOVED_TO,"FILE_CREATE"),
         (IN_MODIFY,"FILE_MODIFY"),
         (IN_DELETE,"FILE_DELETE"),(IN_MOVED_FROM,"FILE_DELETE")]
@@ -52,8 +53,49 @@ def sha256_of(path):
         return None
 
 
+def _add_watch_tree(fd, root, wd2path, on_event):
+    """root 와 그 하위 모든 디렉토리에 inotify watch 추가 (C-2 fix: 재귀).
+    반환=등록된 디렉토리 수. 등록 실패는 조용히 넘기지 않고 WATCH_ERROR 이벤트로 노출(fail-open 금지)."""
+    added = 0
+    # root 자신 + os.walk 로 하위 전 디렉토리. (symlink 는 따라가지 않음 — 무한루프/탈출 방지)
+    dirs = [root]
+    try:
+        for cur, subdirs, _files in os.walk(root, followlinks=False):
+            for sd in subdirs:
+                dirs.append(os.path.join(cur, sd))
+    except OSError:
+        pass
+    for d in dirs:
+        wd = libc.inotify_add_watch(fd, os.fsencode(d), _WATCH_MASK)
+        if wd < 0:
+            # max_user_watches 초과·권한·삭제 등. "감시 못하는 경로"를 시스템이 알게 한다.
+            on_event({"ts": round(time.time(),3), "type": "WATCH_ERROR",
+                      "path": d, "pid": None, "errno": ctypes.get_errno()})
+            continue
+        wd2path[wd] = d
+        added += 1
+    return added
+
+
+def _emit_existing(d, on_event, hash_files):
+    """새로 watch 건 디렉토리에 watch 등록 *전* 이미 만들어진 엔트리를 합성 CREATE 로 보완.
+    디렉토리 생성~watch 등록 사이의 레이스 윈도우를 메운다(유실보다 중복이 안전 = fail-safe)."""
+    try:
+        for entry in os.scandir(d):
+            ev = {"ts": round(time.time(),3), "type": "FILE_CREATE",
+                  "path": entry.path, "pid": None, "synthetic": True}
+            if hash_files and entry.is_file(follow_symlinks=False):
+                digest = sha256_of(entry.path)
+                if digest:
+                    ev["sha256"] = digest
+            on_event(ev)
+    except OSError:
+        pass
+
+
 def watch_files(paths, on_event, stop_after=None, max_events=None, hash_files=True):
-    """paths(문자열 또는 리스트) 를 실시간 감시. 각 이벤트마다 on_event(dict) 호출."""
+    """paths(문자열 또는 리스트) 를 *재귀적으로* 실시간 감시. 각 이벤트마다 on_event(dict) 호출.
+    C-2 fix: 시작 시 트리 전체 watch + 런타임 신규 디렉토리 동적 watch 추가."""
     if isinstance(paths, str):
         paths = [paths]
     fd = libc.inotify_init()
@@ -61,11 +103,12 @@ def watch_files(paths, on_event, stop_after=None, max_events=None, hash_files=Tr
         raise OSError(ctypes.get_errno(), "inotify_init failed")
     wd2path = {}
     for p in paths:
-        wd = libc.inotify_add_watch(fd, os.fsencode(p), _WATCH_MASK)
-        if wd < 0:
-            os.close(fd)
-            raise OSError(ctypes.get_errno(), "inotify_add_watch failed: "+p)
-        wd2path[wd] = p
+        if not os.path.isdir(p):
+            # 존재하지 않거나 디렉토리가 아닌 경로: 죽이지 말고 알린다(S-2 회귀 방지 + fail-open 금지).
+            on_event({"ts": round(time.time(),3), "type": "WATCH_ERROR",
+                      "path": p, "pid": None, "errno": ctypes.get_errno() or 2})
+            continue
+        _add_watch_tree(fd, p, wd2path, on_event)
     n = 0; start = time.time()
     try:
         while True:
@@ -82,12 +125,18 @@ def watch_files(paths, on_event, stop_after=None, max_events=None, hash_files=Tr
                 name = buf[i:i+ln].split(b"\0",1)[0].decode("utf-8","replace") if ln else ""
                 i += ln
                 base = wd2path.get(_wd, "")
+                full = os.path.join(base, name) if name else base
+                # 신규 디렉토리 생성 → 동적으로 그 트리에 watch 추가 + 레이스 보완(C-2 fix)
+                if (mask & IN_ISDIR) and (mask & (IN_CREATE | IN_MOVED_TO)):
+                    _add_watch_tree(fd, full, wd2path, on_event)
+                    _emit_existing(full, on_event, hash_files)
                 for bit, typ in _MAP:
                     if mask & bit:
-                        full = os.path.join(base, name) if name else base
                         ev = {"ts": round(time.time(),3), "type": typ,
                               "path": full, "pid": None}   # inotify는 pid 미제공
-                        if hash_files and typ in ("FILE_CREATE","FILE_MODIFY"):
+                        if (mask & IN_ISDIR):
+                            ev["is_dir"] = True
+                        if hash_files and typ in ("FILE_CREATE","FILE_MODIFY") and not (mask & IN_ISDIR):
                             digest = sha256_of(full)
                             if digest:
                                 ev["sha256"] = digest
@@ -118,6 +167,29 @@ def _proc_snapshot():
     except OSError:
         pass
     return snap
+
+
+def proc_capabilities(interval=1.0):
+    """프로세스 축 관측 능력을 정직하게 보고 (C-1: fail-open 금지 — '못 보는 것'을 시스템이 안다).
+    PRoot 등에서 커널 이벤트(netlink PROC_EVENTS)가 막히면 폴링뿐 → interval 미만 생애 프로세스는 구조적 미탐."""
+    import socket
+    netlink_ok = False
+    err = None
+    try:
+        s = socket.socket(socket.AF_NETLINK, socket.SOCK_DGRAM, 11)  # NETLINK_CONNECTOR
+        s.close(); netlink_ok = True
+    except OSError as e:
+        err = f"{e.errno}:{e.strerror}"
+    return {
+        "method": "netlink-proc" if netlink_ok else "procfs-poll",
+        "poll_interval_sec": interval,
+        "kernel_event_source": netlink_ok,
+        "short_lived_blind": not netlink_ok,
+        "netlink_error": err,
+        "note": ("" if netlink_ok else
+                 f"netlink 차단({err}) → 폴링 해상도 {interval}s 미만 생애의 프로세스"
+                 "(dropper·curl|sh·즉시종료)는 스냅샷 사이에서 미관측 [C-1 OPEN]"),
+    }
 
 
 def watch_procs(on_event, interval=1.0, stop_after=None, max_events=None):
