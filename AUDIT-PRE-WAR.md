@@ -26,6 +26,7 @@
 | flvax "try 8틱 안정" | flvax 4개 .fl 어디에도 `try` 없음 | ❌ 미관찰 (try 없는 행운의 8틱) |
 | security-state "24h 지향" | `security-os.fl` = `(run dir 10)` → 10틱 후 종료 | ❌ 장기실행 코드 아님 |
 | sec-state-stream "Day1/2 검증됨" | A1~A5 대부분 사실, 단 비재귀/short-lived/false-health는 감사 전 미검증 | ⚠️ 부분 |
+| 내 커밋 2df3963 "--port 버그 수정" | 수정본이 `--port`(값없음/비숫자)에 시작 즉시 크래시 (S-1) | ❌ 새 결함 도입 |
 
 ---
 
@@ -112,6 +113,40 @@
 
 ---
 
+## 4.5 자기감사 — 감사자가 이번 세션에 수정한 부분 (거울)
+
+> 감사자가 자기 손으로 고친 코드에 관대하면 그건 감사가 아니다. 내가 남을 비판한 결함을 내 수정부분도 갖고 있다.
+
+### S-1 · "고쳤다"는 `--port` 파서가 새 크래시 엣지를 만들었다
+- **Severity:** HIGH (구현) · **claimed≠observed:** 커밋 `2df3963`은 "--port 값이 경로로 새던 버그 수정"이라 주장 → observed: 수정본이 시작 즉시 크래시하는 새 엣지 도입.
+- **Evidence:** `server.py` `if argv[i]=="--port": PORT=int(argv[i+1])`.
+- **Reproduction (실측):**
+  - `python3 server.py --port` (값 없이) → `IndexError: list index out of range`
+  - `python3 server.py /tmp --port abc` → `ValueError: invalid literal for int()`
+- **Impact:** 오타 한 번에 데몬이 *뜨지도 못하고* 죽는다. **이것은 내가 C-3(flvax try 부재 크래시)에서 비판한 것과 같은 부류 — 입력 가드 부재.**
+- **Fix:** `argv[i+1]` 경계 검사 + `int()` try/except, 실패 시 기본값 폴백.
+
+### S-2 · `watch_files` 멀티경로: 한 경로 실패 = 전체 실명
+- **Severity:** MEDIUM (구현) · **Evidence:** `watch_files` 루프에서 한 `inotify_add_watch` 실패 시 `os.close(fd)` 후 raise → 나머지 유효 경로도 감시 안 됨.
+- **Reproduction (실측):** `watch_files(['/tmp','/nonexistent'])` → `/tmp`까지 통째 `FileNotFoundError`.
+- **Impact:** 경로 하나 오타/삭제가 전 파일축을 무력화. H-1(false-200)과 결합 시: 스레드 죽고 health=ok = 완전 무방비.
+- **Fix:** 경로별 try, 실패는 경고 후 스킵, 0개 성공 시에만 실패.
+
+### S-3 · `sha256_of`: 매 CREATE/MODIFY 전체 파일 해시 — 내가 flvax에서 비판한 그 비용
+- **Severity:** MEDIUM (설계) · **Evidence:** `collector.sha256_of`가 이벤트마다 파일 전체를 읽어 해시(5MB 가드는 있음 — flvax는 그 가드조차 없음).
+- **Reproduction (실측):** 4MB 파일 20회 해시 = **366ms (~17ms/이벤트)**. `mass_modify` burst(수백 이벤트/초)면 collector 스레드가 해시에 묶여 inotify 큐가 밀린다 → C-1/M-4(유실)를 자기가 유발.
+- **Impact:** 나는 H-3에서 flvax `file_read` 전체 로드를 비판했는데, **내 sha256 enrich도 같은 동작이다.** 가드 유무만 다르다.
+- **Fix:** 해시를 collector 경로에서 분리(비동기/샘플링), 또는 mtime/size 선필터 후 변경 시에만 해시.
+
+### 거울 요약
+| 내가 남에게 던진 비판 | 내 코드의 같은 결함 |
+|---|---|
+| C-3 flvax: 입력/IO 가드 부재 크래시 | S-1: `--port` 파서 크래시 |
+| H-3 flvax: 파일 전체 read 비용 | S-3: sha256 매 이벤트 전체 해시 |
+| H-1: 스레드 죽어도 health=ok | S-2: 경로 하나 실패로 스레드 자살 → H-1과 합쳐 완전 무방비 |
+
+---
+
 ## 5. 최종 결론
 
 ### "이 시스템은 어디에서 처음 죽는가?"
@@ -136,6 +171,9 @@
 [A3] short-lived: 12개 즉시종료 프로세스 → PROC_START 포착 1/12
 [A4] store: deque(maxlen=10000) silent drop, 재시작 시 0 (영속성 없음)
 [A5] state.level=NORMAL 인데 rules=[WARN:mass_delete, WARN:file_spread] (모순)
+[S-1] server.py --port (값없음) → IndexError 크래시 / --port abc → ValueError 크래시
+[S-2] watch_files(['/tmp','/nonexistent']) → /tmp까지 통째 FileNotFoundError
+[S-3] 4MB 파일 20회 sha256 = 366ms(~17ms/이벤트), burst 시 collector 큐 밀림
 ```
 재현 절차는 본 레포의 collector/store/state/rules/server.py + 위 공격 시나리오로 동일 재생 가능.
 flvax C-3는 미기동 정적 근거이며, 격리 포트 기동 시 크래시까지 실제 재현 가능.
